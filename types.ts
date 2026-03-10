@@ -46,8 +46,17 @@ export interface ProcessDesignOutput {
   steps: ProcessDesignStep[];
 }
 
-export interface EvidenceExampleOutput {
+export interface EvidenceExample {
   title: string;
-  description: string;
-  content: string;
+  type: 'word' | 'excel';
+  wordContent?: {
+    sections: {
+      heading: string;
+      items: string[];
+    }[];
+  };
+  excelContent?: {
+    headers: string[];
+    rows: string[][];
+  };
 }

@@ -1,8 +1,10 @@
 
 import React, { useState, useRef } from 'react';
 import { QUALITY_CRITERIA } from './constants';
-import { CriterionOutput, ProcessDesignOutput, EvidenceExampleOutput } from './types';
-import { generateEvidence, generateProcessDesign, generateEvidenceExample } from './services/geminiService';
+import { CriterionOutput, ProcessDesignOutput, EvidenceExample } from './types';
+import { generateEvidence, generateProcessDesign, requestEvidenceExample } from './services/geminiService';
+import { generateEvidenceDocx } from './utils/docxGenerator';
+import { generateEvidenceXlsx } from './utils/xlsxGenerator';
 import { 
   ClipboardDocumentCheckIcon, 
   ArrowPathIcon, 
@@ -15,8 +17,18 @@ import {
   SparklesIcon,
   LightBulbIcon,
   DocumentTextIcon,
-  DocumentIcon
+  DocumentIcon,
+  TableCellsIcon
 } from '@heroicons/react/24/outline';
+
+const EXAMPLE_OPTIONS = [
+  "Plantilla de informe final con NC, causa raíz y plan de acciones correctivas",
+  "Registro de control de proceso (checklist) vinculado a NAC",
+  "Acta de inspección con hallazgos y evidencias fotográficas referenciadas",
+  "Registro de calibración/verificación de equipos",
+  "Lista de verificación de cumplimiento documental (NAC)",
+  "Parte de incidencia / no conformidad y acciones inmediatas"
+];
 
 const App: React.FC = () => {
   const [trainingType, setTrainingType] = useState('');
@@ -26,10 +38,36 @@ const App: React.FC = () => {
   const [exporting, setExporting] = useState(false);
   const [results, setResults] = useState<CriterionOutput[]>([]);
   const [processDesign, setProcessDesign] = useState<ProcessDesignOutput | null>(null);
-  const [evidenceExample, setEvidenceExample] = useState<EvidenceExampleOutput | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loadingExample, setLoadingExample] = useState(false);
+  const [showExample, setShowExample] = useState(false);
+  const [exampleRequest, setExampleRequest] = useState(EXAMPLE_OPTIONS[0]);
+  const [customExampleRequest, setCustomExampleRequest] = useState('');
+  const [isGeneratingExample, setIsGeneratingExample] = useState(false);
+  const [generatedExample, setGeneratedExample] = useState<EvidenceExample | null>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
+
+  const handleRequestExample = async () => {
+    const requestText = exampleRequest === 'Otro (especificar)' ? customExampleRequest : exampleRequest;
+    if (!requestText.trim()) {
+      setError("Por favor, especifica el ejemplo que necesitas.");
+      return;
+    }
+    
+    setIsGeneratingExample(true);
+    setError(null);
+    setGeneratedExample(null);
+    setShowExample(true);
+    
+    try {
+      const example = await requestEvidenceExample(requestText);
+      setGeneratedExample(example);
+    } catch (err) {
+      console.error(err);
+      setError("Error al generar el ejemplo de evidencia. Por favor, inténtalo de nuevo.");
+    } finally {
+      setIsGeneratingExample(false);
+    }
+  };
 
   const toggleCriterion = (id: string) => {
     setSelectedCriteria(prev => 
@@ -45,7 +83,6 @@ const App: React.FC = () => {
     setError(null);
     setLoading(true);
     setProcessDesign(null);
-    setEvidenceExample(null);
     try {
       const data = await generateEvidence(trainingType, targetNAC, selectedCriteria);
       setResults(data);
@@ -65,7 +102,6 @@ const App: React.FC = () => {
     setError(null);
     setLoading(true);
     setResults([]);
-    setEvidenceExample(null);
     try {
       const data = await generateProcessDesign(trainingType, targetNAC);
       setProcessDesign(data);
@@ -74,24 +110,6 @@ const App: React.FC = () => {
       setError('Error al generar el diseño del proceso. Por favor, inténtalo de nuevo.');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleGenerateExample = async () => {
-    if (!trainingType || !targetNAC) {
-      setError('Por favor, completa el tipo de formación y el objetivo NAC.');
-      return;
-    }
-    setError(null);
-    setLoadingExample(true);
-    try {
-      const data = await generateEvidenceExample(trainingType, targetNAC);
-      setEvidenceExample(data);
-    } catch (err) {
-      console.error(err);
-      setError('Error al generar el ejemplo de evidencia. Por favor, inténtalo de nuevo.');
-    } finally {
-      setLoadingExample(false);
     }
   };
 
@@ -131,26 +149,80 @@ const App: React.FC = () => {
   };
 
   const exportToWord = () => {
-    if (!resultsRef.current) return;
-    
-    const content = resultsRef.current.innerHTML.replace(/\n/g, '<br/>');
+    let content = '';
+
+    if (processDesign) {
+      content += `<h2>${processDesign.title}</h2>`;
+      content += `<h3>Objetivo</h3><p>${processDesign.objective.replace(/\n/g, '<br/>')}</p>`;
+      content += `<h3>Alcance</h3><p>${processDesign.scope.replace(/\n/g, '<br/>')}</p>`;
+      processDesign.steps.forEach((step, idx) => {
+        content += `<h3>Paso ${idx + 1}: ${step.nac}</h3>`;
+        content += `<p>${step.description.replace(/\n/g, '<br/>')}</p>`;
+        step.evidence.forEach(ev => {
+          content += `<div class="evidence-box">`;
+          content += `<h4>${ev.name}</h4>`;
+          content += `<p>${ev.description.replace(/\n/g, '<br/>')}</p>`;
+          content += `<div class="example-box"><p><strong>Ejemplo:</strong> ${ev.template_hint.replace(/\n/g, '<br/>')}</p></div>`;
+          content += `</div>`;
+        });
+      });
+    } else if (results.length > 0) {
+      results.forEach((criterionResult, index) => {
+        const criterion = QUALITY_CRITERIA.find(c => c.id === criterionResult.criterionId);
+        if (index > 0) {
+          content += `<br clear="all" style="page-break-before:always" />`;
+        }
+        content += `<h2>${criterionResult.criterionId} - ${criterion?.title}</h2>`;
+        content += `<p><strong>Categoría:</strong> ${criterion?.category}</p>`;
+        
+        criterionResult.responses.forEach((resp, idx) => {
+          const gradeInfo = getGradeInfo(resp.gradoCumplimiento, idx);
+          content += `<h3>Opción ${idx + 1} - Grado ${gradeInfo.number} (${gradeInfo.label})</h3>`;
+          content += `<h4>Línea de Actuación</h4>`;
+          content += `<p>${resp.lineasActuacion.replace(/\n/g, '<br/>')}</p>`;
+          
+          content += `<h4>Evidencias Clave</h4>`;
+          resp.evidencias.forEach(ev => {
+            content += `<div class="evidence-box">`;
+            content += `<p><strong>${ev.nombre}</strong> (<em>${ev.codificacion}</em>)</p>`;
+            content += `<p>${ev.explicacion.replace(/\n/g, '<br/>')}</p>`;
+            content += `<div class="example-box"><p><strong>Ejemplo Práctico:</strong><br/>${ev.ejemplo.replace(/\n/g, '<br/>')}</p></div>`;
+            content += `</div>`;
+          });
+          
+          if (resp.crossCutting) {
+            content += `<h4>Transversalidad</h4>`;
+            content += `<p>${resp.crossCutting.replace(/\n/g, '<br/>')}</p>`;
+          }
+          
+          content += `<p><strong>Cumplimiento:</strong> ${resp.gradoCumplimiento.replace(/\n/g, '<br/>')}</p>`;
+          content += `<hr/>`;
+        });
+      });
+    }
+
     const header = `
       <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
       <head>
         <meta charset='utf-8'>
         <style>
           body { font-family: 'Segoe UI', Arial, sans-serif; line-height: 1.5; color: #334155; }
-          h2 { color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 5px; }
-          h3 { color: #1e293b; margin-top: 20px; }
-          .evidence-box { border: 1px solid #e2e8f0; padding: 15px; margin-bottom: 20px; background-color: #f8fafc; border-radius: 10px; }
+          h1 { color: #0f172a; font-size: 24px; }
+          h2 { color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 5px; margin-top: 30px; }
+          h3 { color: #1e293b; margin-top: 20px; font-size: 18px; }
+          h4 { color: #dc2626; margin-top: 15px; font-size: 14px; text-transform: uppercase; }
+          p { margin-bottom: 10px; }
+          .evidence-box { border: 1px solid #e2e8f0; padding: 15px; margin-bottom: 20px; background-color: #f8fafc; }
           .example-box { border: 1px dashed #f59e0b; background-color: #fffbeb; padding: 10px; margin-top: 10px; color: #92400e; }
           .grade { font-weight: bold; font-size: 1.2em; color: #dc2626; }
+          hr { border: 0; border-top: 1px solid #e2e8f0; margin: 20px 0; }
         </style>
       </head>
       <body>
         <h1>INFORME TÉCNICO DE CALIDAD - JCCM</h1>
         <p><strong>Tipo de Formación:</strong> ${trainingType}</p>
         <p><strong>Contexto NAC:</strong> ${targetNAC}</p>
+        <p><strong>Fecha:</strong> ${new Date().toLocaleDateString('es-ES')}</p>
         <hr/>
         ${content}
       </body>
@@ -164,51 +236,6 @@ const App: React.FC = () => {
     const link = document.createElement('a');
     link.href = url;
     link.download = `Informe_Calidad_JCCM_${new Date().toISOString().split('T')[0]}.doc`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const exportExampleToWord = () => {
-    if (!evidenceExample) return;
-    
-    // Convert newlines to <br/> and remove leading spaces so numbers align to the left
-    const content = evidenceExample.content.split('\n').map(line => line.trimStart()).join('<br/>');
-    const header = `
-      <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
-      <head>
-        <meta charset='utf-8'>
-        <style>
-          body { font-family: 'Calibri', 'Segoe UI', Arial, sans-serif; line-height: 1.6; color: #000000; }
-          .document-container { width: 100%; max-width: 800px; margin: 0 auto; padding: 20px; }
-          .header { border-bottom: 2px solid #b91c1c; padding-bottom: 15px; margin-bottom: 25px; text-align: center; }
-          h1 { color: #1e293b; font-size: 22px; text-transform: uppercase; margin: 0; letter-spacing: 1px; }
-          .description { font-style: italic; color: #475569; text-align: center; margin-bottom: 35px; font-size: 14px; }
-          .content { font-family: 'Calibri', 'Segoe UI', Arial, sans-serif; font-size: 14px; text-align: left; }
-        </style>
-      </head>
-      <body>
-        <div class="document-container">
-          <div class="header">
-            <h1>${evidenceExample.title}</h1>
-          </div>
-          <p class="description">${evidenceExample.description}</p>
-          <div class="content">
-            ${content}
-          </div>
-        </div>
-      </body>
-      </html>`;
-
-    const blob = new Blob(['\ufeff', header], {
-      type: 'application/msword'
-    });
-    
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Ejemplo_Evidencia_${new Date().toISOString().split('T')[0]}.doc`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -288,26 +315,22 @@ const App: React.FC = () => {
           <button
             onClick={handleGenerateProcessDesign}
             disabled={loading}
-            aria-label="Generar Opción 1 Diseño del Proceso"
-            aria-busy={loading}
-            className={`py-4 rounded-2xl font-black text-white shadow-xl flex items-center justify-center space-x-3 transition-all focus:outline-none focus:ring-4 focus:ring-slate-500/50 ${
-              loading ? 'bg-slate-400 cursor-not-allowed' : 'bg-slate-800 hover:bg-slate-900 active:scale-[0.98]'
+            className={`py-4 rounded-2xl font-black text-white shadow-xl flex items-center justify-center space-x-3 transition-all ${
+              loading ? 'bg-slate-400' : 'bg-slate-800 hover:bg-slate-900 active:scale-[0.98]'
             }`}
           >
-            {loading ? <ArrowPathIcon className="h-5 w-5 animate-spin" aria-hidden="true" /> : <SparklesIcon className="h-5 w-5" aria-hidden="true" />}
+            {loading ? <ArrowPathIcon className="h-5 w-5 animate-spin" /> : <SparklesIcon className="h-5 w-5" />}
             <span className="uppercase tracking-widest text-sm">{loading ? 'Procesando...' : 'Opción 1 Diseño del Proceso'}</span>
           </button>
 
           <button
             onClick={handleGenerate}
             disabled={loading}
-            aria-label="Generar Evidencias para los criterios seleccionados"
-            aria-busy={loading}
-            className={`py-4 rounded-2xl font-black text-white shadow-xl flex items-center justify-center space-x-3 transition-all focus:outline-none focus:ring-4 focus:ring-red-500/50 ${
-              loading ? 'bg-slate-400 cursor-not-allowed' : 'bg-red-600 hover:bg-red-700 active:scale-[0.98]'
+            className={`py-4 rounded-2xl font-black text-white shadow-xl flex items-center justify-center space-x-3 transition-all ${
+              loading ? 'bg-slate-400' : 'bg-red-600 hover:bg-red-700 active:scale-[0.98]'
             }`}
           >
-            {loading ? <ArrowPathIcon className="h-5 w-5 animate-spin" aria-hidden="true" /> : <BeakerIcon className="h-5 w-5" aria-hidden="true" />}
+            {loading ? <ArrowPathIcon className="h-5 w-5 animate-spin" /> : <BeakerIcon className="h-5 w-5" />}
             <span className="uppercase tracking-widest text-sm">{loading ? 'Procesando...' : 'Generar Evidencias'}</span>
           </button>
         </div>
@@ -412,7 +435,7 @@ const App: React.FC = () => {
                             <div className="space-y-4 flex-grow">
                               <div>
                                 <h4 className="text-[9px] font-black text-red-600 uppercase mb-2">Línea de Actuación</h4>
-                                <p className="text-xs text-slate-700 leading-relaxed italic whitespace-pre-wrap text-left">{resp.lineasActuacion.split('\n').map(l => l.trimStart()).join('\n')}</p>
+                                <p className="text-xs text-slate-700 leading-relaxed italic">{resp.lineasActuacion}</p>
                               </div>
 
                               <div className="space-y-3">
@@ -420,10 +443,10 @@ const App: React.FC = () => {
                                 {resp.evidencias.map((ev, evIdx) => (
                                   <div key={evIdx} className="bg-white border border-slate-200 p-4 rounded-2xl shadow-sm">
                                     <div className="flex justify-between items-start mb-1">
-                                      <span className="text-[11px] font-black text-slate-900 leading-tight text-left">{ev.nombre}</span>
+                                      <span className="text-[11px] font-black text-slate-900 leading-tight">{ev.nombre}</span>
                                       <span className="text-[8px] font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-500">{ev.codificacion}</span>
                                     </div>
-                                    <p className="text-[10px] text-slate-500 mb-3 whitespace-pre-wrap text-left">{ev.explicacion.split('\n').map(l => l.trimStart()).join('\n')}</p>
+                                    <p className="text-[10px] text-slate-500 mb-3">{ev.explicacion}</p>
                                     
                                     {/* Ejemplo Visual */}
                                     <div className="bg-amber-50 border border-amber-100 rounded-xl p-3">
@@ -431,7 +454,7 @@ const App: React.FC = () => {
                                         <LightBulbIcon className="h-3 w-3" />
                                         <span className="text-[8px] font-black uppercase tracking-widest">Ejemplo Práctico</span>
                                       </div>
-                                      <p className="text-[11px] text-amber-900 font-bold leading-tight whitespace-pre-wrap text-left">{ev.ejemplo.split('\n').map(l => l.trimStart()).join('\n')}</p>
+                                      <p className="text-[11px] text-amber-900 font-bold leading-tight">{ev.ejemplo}</p>
                                     </div>
                                   </div>
                                 ))}
@@ -454,57 +477,161 @@ const App: React.FC = () => {
             </div>
           )}
         </div>
-
-        {/* Botón Ejemplo Evidencia */}
-        <div className="flex justify-center mt-8 no-print">
-          <button
-            onClick={handleGenerateExample}
-            disabled={loadingExample}
-            aria-label="Generar Ejemplo de Evidencia"
-            aria-busy={loadingExample}
-            className={`py-3 px-8 rounded-xl font-black text-white shadow-lg flex items-center justify-center space-x-2 transition-all focus:outline-none focus:ring-4 focus:ring-amber-500/50 ${
-              loadingExample ? 'bg-slate-400 cursor-not-allowed' : 'bg-amber-500 hover:bg-amber-600 active:scale-[0.98]'
-            }`}
-          >
-            {loadingExample ? <ArrowPathIcon className="h-5 w-5 animate-spin" aria-hidden="true" /> : <DocumentTextIcon className="h-5 w-5" aria-hidden="true" />}
-            <span className="uppercase tracking-widest text-sm">{loadingExample ? 'Generando...' : 'Ejemplo Evidencia'}</span>
-          </button>
-        </div>
-
-        {/* Vista del Ejemplo */}
-        {evidenceExample && (
-          <div className="bg-amber-50 rounded-[2rem] p-10 border border-amber-200 shadow-sm mt-8 animate-fadeIn">
-            <div className="flex items-center justify-between mb-6">
-              <div className="flex items-center gap-3">
-                <div className="bg-amber-100 p-2 rounded-xl">
-                  <LightBulbIcon className="h-6 w-6 text-amber-600" />
-                </div>
-                <h3 className="text-2xl font-black text-amber-900 uppercase">Ejemplo Real de Evidencia</h3>
-              </div>
-              <button 
-                onClick={exportExampleToWord} 
-                className="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition-all shadow-md"
-              >
-                <DocumentIcon className="h-4 w-4" /> DESCARGAR WORD
-              </button>
-            </div>
-            <div className="bg-white p-10 md:p-14 rounded-sm border border-slate-200 shadow-xl mx-auto max-w-4xl relative overflow-hidden">
-              {/* Decorative Document Edge */}
-              <div className="absolute top-0 left-0 w-full h-2 bg-gradient-to-r from-red-700 via-red-600 to-red-700"></div>
-              
-              <div className="border-b-2 border-red-700 pb-6 mb-8 text-center">
-                <h4 className="text-2xl font-serif font-black text-slate-900 uppercase tracking-widest">{evidenceExample.title}</h4>
-              </div>
-              <p className="text-sm text-slate-500 mb-10 italic text-center max-w-2xl mx-auto">{evidenceExample.description}</p>
-              
-              <div className="whitespace-pre-wrap font-serif text-[15px] text-slate-800 leading-relaxed text-left">
-                {evidenceExample.content.split('\n').map(line => line.trimStart()).join('\n')}
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     )}
+
+      {/* Solicitar Ejemplo Evidencia Section */}
+      {(results.length > 0 || processDesign) && (
+        <div className="mt-12 w-full max-w-4xl mx-auto bg-white rounded-3xl shadow-xl border border-slate-200 p-8 md:p-12 animate-fadeIn no-print">
+          <div className="mb-8">
+            <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight flex items-center gap-3">
+              <DocumentTextIcon className="h-8 w-8 text-amber-500" />
+              Solicitar ejemplo de evidencia
+            </h2>
+            <p className="text-sm text-slate-500 mt-2 font-medium">Selecciona un tipo de evidencia o describe uno personalizado para generar una plantilla de ejemplo.</p>
+          </div>
+
+          <div className="space-y-6">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-widest mb-2">Tipo de evidencia</label>
+              <select
+                value={exampleRequest}
+                onChange={(e) => setExampleRequest(e.target.value)}
+                className="w-full bg-slate-50 border-2 border-slate-200 rounded-xl px-4 py-3 text-sm font-medium text-slate-700 focus:outline-none focus:border-amber-500 focus:ring-4 focus:ring-amber-500/10 transition-all"
+              >
+                {EXAMPLE_OPTIONS.map((opt, idx) => (
+                  <option key={idx} value={opt}>{opt}</option>
+                ))}
+                <option value="Otro (especificar)">Otro (especificar)</option>
+              </select>
+            </div>
+
+            {exampleRequest === 'Otro (especificar)' && (
+              <div className="animate-fadeIn">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-widest mb-2">Especificar evidencia</label>
+                <input
+                  type="text"
+                  value={customExampleRequest}
+                  onChange={(e) => setCustomExampleRequest(e.target.value)}
+                  placeholder="Ej: Plantilla para control de asistencia diaria"
+                  className="w-full bg-slate-50 border-2 border-slate-200 rounded-xl px-4 py-3 text-sm font-medium text-slate-700 focus:outline-none focus:border-amber-500 focus:ring-4 focus:ring-amber-500/10 transition-all"
+                />
+              </div>
+            )}
+
+            <div className="flex justify-end pt-4">
+              <button
+                onClick={handleRequestExample}
+                disabled={isGeneratingExample}
+                className={`bg-amber-500 hover:bg-amber-600 text-white px-8 py-4 rounded-2xl font-black shadow-xl flex items-center gap-3 transition-all active:scale-[0.98] ${isGeneratingExample ? 'opacity-70 cursor-not-allowed' : ''}`}
+              >
+                {isGeneratingExample ? (
+                  <ArrowPathIcon className="h-6 w-6 animate-spin" />
+                ) : (
+                  <LightBulbIcon className="h-6 w-6" />
+                )}
+                <span className="uppercase tracking-widest text-sm">
+                  {isGeneratingExample ? 'Generando...' : 'Pedir Ejemplo de Evidencia'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Preview Panel */}
+          {showExample && generatedExample && (
+            <div className="mt-12 pt-12 border-t border-slate-200 animate-fadeIn relative">
+              <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-amber-400 to-orange-500 rounded-full"></div>
+              
+              <div className="text-center mb-10">
+                <h3 className="text-2xl font-black text-slate-900 uppercase tracking-tight">{generatedExample.title}</h3>
+                <p className="text-sm font-bold text-slate-500 uppercase tracking-widest mt-2">
+                  Formato: {generatedExample.type === 'word' ? 'Documento (Word)' : 'Tabla (Excel)'}
+                </p>
+              </div>
+
+              {/* Word Preview */}
+              {generatedExample.type === 'word' && generatedExample.wordContent && (
+                <div className="space-y-6 text-sm text-slate-700 max-w-3xl mx-auto">
+                  {generatedExample.wordContent.sections.map((section, idx) => (
+                    <div key={idx} className="bg-slate-50 rounded-2xl p-6 border border-slate-100">
+                      <h4 className="text-lg font-black text-slate-800 mb-4 border-b border-slate-200 pb-2">
+                        {idx + 1}. {section.heading}
+                      </h4>
+                      <ul className="space-y-3 font-medium">
+                        {section.items.map((item, itemIdx) => {
+                          const parts = item.split(':');
+                          if (parts.length > 1) {
+                            return (
+                              <li key={itemIdx} className="flex items-start">
+                                <span className="font-bold text-slate-900 min-w-[30%] pr-4">{parts[0]}:</span>
+                                <span className="text-slate-500 italic">{parts.slice(1).join(':').trim()}</span>
+                              </li>
+                            );
+                          }
+                          return (
+                            <li key={itemIdx} className="flex items-start">
+                              <span className="text-slate-700">{item}</span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Excel Preview */}
+              {generatedExample.type === 'excel' && generatedExample.excelContent && (
+                <div className="w-full overflow-x-auto bg-slate-50 rounded-2xl border border-slate-200">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr>
+                        {generatedExample.excelContent.headers.map((header, idx) => (
+                          <th key={idx} className="bg-slate-200 text-slate-800 font-bold text-xs uppercase tracking-wider p-4 border-b border-slate-300 whitespace-nowrap">
+                            {header}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {generatedExample.excelContent.rows.map((row, rowIdx) => (
+                        <tr key={rowIdx} className="border-b border-slate-200 last:border-0 hover:bg-white transition-colors">
+                          {row.map((cell, cellIdx) => (
+                            <td key={cellIdx} className={`p-4 text-sm ${cell === '[Completar]' || cell === '' ? 'text-slate-400 italic' : 'text-slate-700 font-medium'}`}>
+                              {cell || '[Completar]'}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Download Buttons */}
+              <div className="flex justify-center gap-4 pt-10 mt-10 border-t border-slate-200">
+                <button
+                  onClick={() => generateEvidenceDocx(generatedExample)}
+                  className="bg-blue-600 hover:bg-blue-700 text-white px-8 py-4 rounded-2xl font-black shadow-xl flex items-center gap-3 transition-all active:scale-[0.98]"
+                >
+                  <DocumentIcon className="h-6 w-6" />
+                  <span className="uppercase tracking-widest text-sm">Descargar (Word)</span>
+                </button>
+                
+                {generatedExample.type === 'excel' && (
+                  <button
+                    onClick={() => generateEvidenceXlsx(generatedExample)}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-8 py-4 rounded-2xl font-black shadow-xl flex items-center gap-3 transition-all active:scale-[0.98]"
+                  >
+                    <TableCellsIcon className="h-6 w-6" />
+                    <span className="uppercase tracking-widest text-sm">Descargar (Excel)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Footer */}
       <footer className="mt-20 py-10 border-t border-slate-200 text-center text-slate-400 no-print">
